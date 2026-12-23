@@ -1894,6 +1894,9 @@ pub struct SummaryReport {
     zone_peak_cooling: HashMap<String, (f64, u32, u32, u32, f64)>,
     /// Zone floor areas for W/m² calculations
     zone_floor_areas: HashMap<String, f64>,
+    /// Zone multipliers: zone rates are per instance, building totals count
+    /// every instance. Missing zones count once.
+    zone_multipliers: HashMap<String, f64>,
     /// Per-submeter monthly energy [J]: (submeter, end_use) -> [12 months]
     submeter_monthly_j: HashMap<(String, String), [f64; 12]>,
     /// ASHRAE climate zone string (e.g., "5A") for 90.4 limit table lookup.
@@ -1935,6 +1938,7 @@ impl SummaryReport {
             zone_peak_heating: HashMap::new(),
             zone_peak_cooling: HashMap::new(),
             zone_floor_areas: HashMap::new(),
+            zone_multipliers: HashMap::new(),
             submeter_monthly_j: HashMap::new(),
             climate_zone: None,
         }
@@ -1948,6 +1952,11 @@ impl SummaryReport {
     /// Set zone floor areas for W/m² calculations in zone loads summary.
     pub fn set_zone_areas(&mut self, areas: HashMap<String, f64>) {
         self.zone_floor_areas = areas;
+    }
+
+    /// Set zone multipliers so building totals and peaks count every instance.
+    pub fn set_zone_multipliers(&mut self, multipliers: HashMap<String, f64>) {
+        self.zone_multipliers = multipliers;
     }
 
     /// Set envelope area data for WWR reporting.
@@ -1967,11 +1976,19 @@ impl SummaryReport {
         self.dt = snapshot.dt;
 
         let month_idx = (snapshot.month.saturating_sub(1) as usize).min(11);
-        let me = &mut self.monthly[month_idx];
 
-        // Accumulate energy
-        let total_heating: f64 = snapshot.zone_heating_rate.values().sum();
-        let total_cooling: f64 = snapshot.zone_cooling_rate.values().sum();
+        // Accumulate energy. Zone rates are per instance; a multiplied zone
+        // counts every instance in the building totals and peaks.
+        let mults = &self.zone_multipliers;
+        let building_total = |rates: &HashMap<String, f64>| -> f64 {
+            rates
+                .iter()
+                .map(|(z, r)| r * mults.get(z).copied().unwrap_or(1.0))
+                .sum()
+        };
+        let total_heating: f64 = building_total(&snapshot.zone_heating_rate);
+        let total_cooling: f64 = building_total(&snapshot.zone_cooling_rate);
+        let me = &mut self.monthly[month_idx];
 
         me.heating_j += total_heating * snapshot.dt;
         me.cooling_j += total_cooling * snapshot.dt;
@@ -4195,6 +4212,28 @@ mod tests {
         // Jan heating = 100W * 3600s * 10 = 3,600,000 J = 1.0 kWh
         let jan_kwh = report.monthly[0].heating_j / 3_600_000.0;
         assert!((jan_kwh - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_summary_report_counts_zone_multiplier() {
+        let mut report = SummaryReport::new(HashMap::new(), HashMap::new());
+        let mut mults = HashMap::new();
+        mults.insert("Mid".to_string(), 4.0);
+        report.set_zone_multipliers(mults);
+
+        // One hour: Mid (x4) heats at 100 W, Top (x1) at 50 W, Mid cools 10 W
+        let mut snap = OutputSnapshot::new(1, 1, 1, 1, 3600.0);
+        snap.zone_heating_rate.insert("Mid".to_string(), 100.0);
+        snap.zone_heating_rate.insert("Top".to_string(), 50.0);
+        snap.zone_cooling_rate.insert("Mid".to_string(), 10.0);
+        report.add_snapshot(&snap);
+
+        // Building heating = 100 * 4 + 50 = 450 Wh; cooling = 40 Wh
+        assert!((report.monthly[0].heating_j / 3600.0 - 450.0).abs() < 1e-6);
+        assert!((report.monthly[0].cooling_j / 3600.0 - 40.0).abs() < 1e-6);
+        assert!((report.peak_heating.0 - 450.0).abs() < 1e-6);
+        // Per-zone peaks stay per instance
+        assert!((report.zone_peak_heating["Mid"].0 - 100.0).abs() < 1e-6);
     }
 
     #[test]

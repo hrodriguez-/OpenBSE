@@ -2723,6 +2723,15 @@ fn main() -> Result<()> {
                     .map(|z| (z.input.name.clone(), z.input.floor_area))
                     .collect();
                 report.set_zone_areas(zone_areas);
+
+                // Zone rates are per instance; the building totals and peaks
+                // count every instance of a multiplied zone.
+                let zone_mults: std::collections::HashMap<String, f64> = env
+                    .zones
+                    .iter()
+                    .map(|z| (z.input.name.clone(), z.input.zone_multiplier as f64))
+                    .collect();
+                report.set_zone_multipliers(zone_mults);
             }
             if let Some(ref cz) = model.climate_zone {
                 report.set_climate_zone(cz.clone());
@@ -6701,14 +6710,13 @@ fn simulate_all_loops(
             || li.system_type == AirLoopSystemType::Fcu
         {
             let control_zone = li.served_zones.first().map(|s| s.as_str()).unwrap_or("");
-            // Zone multiplier: equipment is sized for multiplied load, so the
-            // PLR numerator (zone demand) must also be multiplied to get the
-            // correct fraction of coil/fan capacity used.
-            let zmult_plr = zone_multipliers.get(control_zone).copied().unwrap_or(1) as f64;
-            let zone_cool_load =
-                zone_cooling_loads.get(control_zone).copied().unwrap_or(0.0) * zmult_plr;
-            let zone_heat_load =
-                zone_heating_loads.get(control_zone).copied().unwrap_or(0.0) * zmult_plr;
+            // Zone multiplier: none here. A single-zone unit serves one
+            // instance of its zone (7d727f7): the zone load is per instance
+            // and so are the unit's flow and capacity, so PLR = load / cap
+            // takes no multiplier. Multiplying the load alone pushed PLR to 1
+            // or 0 on multiplied zones and cycled the unit every timestep.
+            let zone_cool_load = zone_cooling_loads.get(control_zone).copied().unwrap_or(0.0);
+            let zone_heat_load = zone_heating_loads.get(control_zone).copied().unwrap_or(0.0);
             let control_temp = zone_temps.get(control_zone).copied().unwrap_or(21.0);
             // A per-zone hourly setpoint schedule (night setback) overrides the
             // constant setpoint, matching the ideal-load predictor.
@@ -6837,8 +6845,7 @@ fn simulate_all_loops(
                                 let signed_load = zone_loads_to_heating_sp
                                     .get(control_zone)
                                     .copied()
-                                    .unwrap_or(zone_heat_load)
-                                    * zmult_plr;
+                                    .unwrap_or(zone_heat_load);
                                 signed_load - q_fan + q_oa
                             } else {
                                 0.0
@@ -6917,7 +6924,7 @@ fn simulate_all_loops(
                                     heat_sp,
                                     cool_sp,
                                 )
-                                .map_or(0.0, |q| q * zmult_plr + q_fan + q_oa)
+                                .map_or(0.0, |q| q + q_fan + q_oa)
                             } else {
                                 0.0
                             };
